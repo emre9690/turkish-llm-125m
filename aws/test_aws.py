@@ -71,6 +71,37 @@ elif tool == "aws":
         "ec2 describe-key-pairs": [], "iam create-instance-profile": {"Roles": []},
         "s3api get-bucket-tagging": {"TagSet": tags},
     }
+    subnet_errors = os.environ.get("STUB_SUBNET_ERRORS")
+    if subnet_errors is not None:
+        responses["ec2 describe-instance-type-offerings"] = ["us-east-1a", "us-east-1b", "us-east-1c"]
+        responses["ec2 describe-subnets"] = [
+            {"AvailabilityZone": f"us-east-1{zone}", "SubnetId": f"subnet-{zone}"}
+            for zone in "dcba"
+        ]
+    if os.environ.get("STUB_REUSE_RESOURCES"):
+        previous = [json.loads(line) for line in (cloud / "calls.jsonl").read_text().splitlines()]
+        if op == "iam get-role":
+            role = arg("--role-name")
+            created = next(call for call in previous if call[:2] == ["iam", "create-role"] and role in call)
+            trust = json.loads(created[created.index("--assume-role-policy-document") + 1])
+            responses[op] = {"Tags": tags, "AssumeRolePolicyDocument": trust,
+                             "Arn": "arn:aws:iam::123456789012:role/" + role}
+        if op == "ec2 describe-key-pairs":
+            imported = next(call for call in previous if call[:2] == ["ec2", "import-key-pair"])
+            fingerprint = imported[imported.index("--tag-specifications") + 1].split("ssh-sha256,Value=")[1][:-2]
+            responses[op] = [{"Tags": tags + [{"Key": "ssh-sha256", "Value": fingerprint}]}]
+        responses.update({
+            "s3api head-bucket": {}, "scheduler get-schedule-group": {},
+            "scheduler list-tags-for-resource": {"Tags": tags},
+            "iam list-attached-role-policies": [], "iam list-role-policies": ["training-artifacts"],
+            "iam get-instance-profile": {"Tags": tags, "Roles": [{"RoleName": "turkish-llm-125m-us-east-1-test"}]},
+            "ec2 describe-security-groups": [{
+                "Tags": tags, "GroupId": "sg-123", "IpPermissions": [{
+                    "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
+                    "IpRanges": [{"CidrIp": "192.0.2.42/32"}],
+                }],
+            }],
+        })
     if op in responses:
         emit(responses[op])
     elif op == "ec2 describe-instances":
@@ -83,6 +114,10 @@ elif tool == "aws":
         else:
             emit([])
     elif op == "ec2 run-instances":
+        subnet = json.loads(arg("--network-interfaces"))[0]["SubnetId"]
+        error = json.loads(subnet_errors or "{}").get(subnet)
+        if error:
+            reject(f"aws: [ERROR]: An error occurred ({error}) when calling the RunInstances operation: fixture")
         (cloud / "user-data").write_bytes(Path(arg("--user-data").removeprefix("file://")).read_bytes())
         emit("None" if os.environ.get("STUB_NO_INSTANCE_ID") else "i-123")
     elif op in {"iam get-role", "iam get-instance-profile"}:
@@ -356,14 +391,59 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertIn("Watchdog is not confirmed; terminating i-123 immediately", failed.stderr)
         self.assertEqual(self.calls()[-1], ["ec2", "terminate-instances", "--instance-ids", "i-123"])
 
-        no_id = self.shell(*launch, **options, STUB_NO_INSTANCE_ID="1")
+        before = len(self.calls())
+        no_id = self.shell(*launch, **options, STUB_NO_INSTANCE_ID="1",
+                           STUB_SUBNET_ERRORS='{"subnet-a":"InsufficientInstanceCapacity"}')
         self.assertNotEqual(no_id.returncode, 0)
         self.assertIn("Unexpected launch response: None", no_id.stderr)
         self.assertIn("Watchdog is not confirmed; terminating i-123 immediately", no_id.stderr)
-        lookup, terminate = self.calls()[-2:]
-        self.assertIn("Name=client-token,Values=turkish-llm-125m-test-1", lookup)
+        calls = self.calls()[before:]
+        runs = [call for call in calls if call[:2] == ["ec2", "run-instances"]]
+        self.assertEqual(len(runs), 2)
+        lookup, terminate = calls[-2:]
+        token = runs[-1][runs[-1].index("--client-token") + 1]
+        self.assertIn(f"Name=client-token,Values={token}", lookup)
         self.assertIn("Name=tag:run,Values=test", lookup)
         self.assertEqual(terminate, ["ec2", "terminate-instances", "--instance-ids", "i-123"])
+
+    def test_launcher_falls_back_across_subnets_and_reuses_run_resources(self):
+        key = self.work / "test-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        launch = (AWS / "launch.sh", "test", "--launch", "--max-usd", "100")
+        options = {"SSH_PUBLIC_KEY": f"{key}.pub"}
+        errors = {"subnet-a": "InsufficientInstanceCapacity", "subnet-b": "Unsupported",
+                  "subnet-c": "InsufficientInstanceCapacity"}
+        failed = self.shell(*launch, **options, STUB_SUBNET_ERRORS=json.dumps(errors))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("EC2 rejected all offered g5.xlarge subnets", failed.stderr)
+        self.assertNotIn("URGENT", failed.stderr)
+        first_calls = self.calls()
+        cutoff_path = self.cloud / BUCKET / "runs/test/cutoff.json"
+        cutoff = cutoff_path.read_bytes()
+
+        del errors["subnet-c"]
+        rerun = self.shell(*launch, **options, STUB_SUBNET_ERRORS=json.dumps(errors), STUB_REUSE_RESOURCES="1")
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        self.assertIn("Instance ID: i-123", rerun.stdout)
+        self.assertEqual(cutoff_path.read_bytes(), cutoff)
+        calls = self.calls()
+        attempts = [call for call in calls if call[:2] == ["ec2", "run-instances"]]
+        subnets = [json.loads(call[call.index("--network-interfaces") + 1])[0]["SubnetId"] for call in attempts]
+        tokens = [call[call.index("--client-token") + 1] for call in attempts]
+        self.assertEqual(subnets, ["subnet-a", "subnet-b", "subnet-c"] * 2)
+        self.assertEqual(len(set(tokens[:3])), 3)
+        self.assertEqual(tokens[:3], tokens[3:])
+        self.assertTrue(all(len(token) <= 64 for token in tokens))
+        schedule = ["scheduler", "create-schedule"]
+        self.assertFalse(any(call[:2] == schedule for call in first_calls))
+        self.assertEqual(sum(call[:2] == schedule for call in calls), 1)
+        self.assertFalse(any(call[:2] == ["ec2", "terminate-instances"] for call in calls))
+        creates = {("s3api", "create-bucket"), ("iam", "create-role"), ("iam", "create-instance-profile"),
+                   ("iam", "add-role-to-instance-profile"), ("ec2", "create-security-group"),
+                   ("ec2", "authorize-security-group-ingress"), ("ec2", "import-key-pair"),
+                   ("scheduler", "create-schedule-group"), ("s3api", "put-object")}
+        self.assertEqual({tuple(call[:2]) for call in first_calls} & creates, creates)
+        self.assertFalse(any(tuple(call[:2]) in creates for call in calls[len(first_calls):]))
 
     def test_status_and_teardown_keep_artifacts(self):
         log = self.cloud / BUCKET / "runs/test/training.log"
