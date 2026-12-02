@@ -35,10 +35,12 @@ runtime_quote() {
         Type=TERM_MATCH,Field=preInstalledSw,Value=NA \
         Type=TERM_MATCH,Field=capacitystatus,Value=Used 2>/dev/null) \
         || ! gp3=$(price_rate GB-Mo Type=TERM_MATCH,Field=volumeApiName,Value=gp3 2>/dev/null); then
-        [[ $region == us-east-1 ]] || die "Pricing API unavailable; no documented fallback for $region"
-        printf 'Using the documented us-east-1 on-demand price fallback.\n' >&2
-        instance=1.006
-        gp3=0.08
+        case "$region" in
+            us-east-1) instance=1.006; gp3=0.08 ;;
+            eu-central-1) instance=1.258; gp3=0.0952 ;;
+            *) die "Pricing API unavailable; no documented fallback for $region" ;;
+        esac
+        printf 'Using the documented %s on-demand price fallback.\n' "$region" >&2
     fi
     python3 - "$cap" "$instance" "$gp3" <<'PY'
 import json
