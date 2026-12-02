@@ -93,8 +93,31 @@ elif tool == "aws":
     elif op == "scheduler create-schedule":
         if os.environ.get("STUB_NO_SCHEDULER"):
             reject("AccessDeniedException for scheduler")
+    elif op == "pricing get-products":
+        if os.environ.get("STUB_NO_PRICING"):
+            reject("AccessDeniedException for Pricing")
+        is_gpu = any("Field=instanceType" in a for a in args)
+        dimension = {"unit": "Hrs" if is_gpu else "GB-Mo",
+                     "pricePerUnit": {"USD": "1.006" if is_gpu else "0.08"}}
+        emit({"PriceList": [json.dumps({"terms": {"OnDemand": {"term": {
+            "priceDimensions": {"dimension": dimension},
+        }}}})]})
+    elif op == "budgets create-budget":
+        if os.environ.get("STUB_NO_BUDGETS"):
+            reject("AccessDeniedException for Budgets")
     elif op == "s3api head-bucket":
         reject("An error occurred (404) when calling the HeadBucket operation: Not Found")
+    elif op == "s3api get-object":
+        path = cloud / arg("--bucket") / arg("--key")
+        if not path.exists():
+            reject("NoSuchKey")
+        shutil.copyfile(path, args[-1])
+    elif op == "s3api put-object":
+        path = cloud / arg("--bucket") / arg("--key")
+        if path.exists() and "--if-none-match" in args:
+            reject("PreconditionFailed")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(arg("--body"), path)
     elif op == "s3api list-objects-v2":
         prefix = arg("--prefix")
         base = cloud / arg("--bucket")
@@ -166,7 +189,7 @@ class AWSOfflineTest(unittest.TestCase):
             "BUCKET": BUCKET, "RUN_PREFIX": "runs/test", "REPO_COMMIT": COMMIT,
             "AWS_ACCESS_KEY_ID": "offline-test-id", "AWS_SECRET_ACCESS_KEY": "offline-test-value",
         }
-        for key in ("MAX_HOURS", "G5_HOURLY_USD", "BUDGET_USD", "NON_COMPUTE_USD", "LAUNCH_ATTEMPT"):
+        for key in ("BUDGET_ALERT_EMAIL", "LAUNCH_ATTEMPT"):
             self.env.pop(key, None)
 
     def shell(self, *args, **environment):
@@ -211,12 +234,12 @@ class AWSOfflineTest(unittest.TestCase):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
         launch = (AWS / "launch.sh", "test", "--launch")
         options = {"SSH_PUBLIC_KEY": f"{key}.pub"}
-        too_costly = self.shell(*launch, **options, MAX_HOURS="30")
+        too_costly = self.shell(*launch, "--max-usd", "100.01", **options)
         self.assertNotEqual(too_costly.returncode, 0)
-        self.assertIn("exceeds budget", too_costly.stderr)
+        self.assertIn("at most $100", too_costly.stderr)
         self.assertFalse((self.cloud / "calls.jsonl").exists())
 
-        success = self.shell(*launch, **options)
+        success = self.shell(*launch, "--max-usd", "100", **options, BUDGET_ALERT_EMAIL="owner@example.test")
         self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
         self.assertIn("Public IP: 192.0.2.228", success.stdout)
         self.assertTrue((self.cloud / BUCKET / f"runs/test/sources/{COMMIT}.tar.gz").is_file())
@@ -232,6 +255,24 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertEqual(json.loads(target["Input"]), {"InstanceIds": ["i-123"]})
         self.assertTrue(target["Arn"].endswith(":ec2:terminateInstances"))
         self.assertFalse(any(call[:2] == ["ec2", "terminate-instances"] for call in ops))
+        cutoff_path = self.cloud / BUCKET / "runs/test/cutoff.json"
+        cutoff = json.loads(cutoff_path.read_text())
+        self.assertEqual(cutoff["cap"], "100.00")
+        self.assertEqual(cutoff["hourly"], "1.034810")
+        self.assertGreater(cutoff["seconds"] / 3600, 89)
+        self.assertLess(cutoff["seconds"] / 3600, 90)
+        budget = next(call for call in ops if call[:2] == ["budgets", "create-budget"])
+        spec = json.loads(budget[budget.index("--budget") + 1])
+        self.assertEqual(spec["CostFilters"]["TagKeyValue"], ["user:project$turkish-llm-125m"])
+        notification = json.loads(budget[budget.index("--notifications-with-subscribers") + 1])[0]
+        self.assertEqual(notification["Notification"]["Threshold"], 100)
+        self.assertEqual(notification["Subscribers"][0]["Address"], "owner@example.test")
+
+        fallback = self.shell(*launch, **options, LAUNCH_ATTEMPT="2", STUB_NO_PRICING="1", STUB_NO_BUDGETS="1")
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("documented us-east-1 on-demand price fallback", fallback.stderr)
+        self.assertIn("Could not create the advisory AWS Budget", fallback.stderr)
+        self.assertEqual(json.loads(cutoff_path.read_text()), cutoff)
 
         failed = self.shell(*launch, **options, STUB_NO_SCHEDULER="1")
         self.assertNotEqual(failed.returncode, 0)

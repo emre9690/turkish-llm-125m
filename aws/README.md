@@ -10,25 +10,38 @@ instance needs at least **4 vCPUs** of quota. The default region is
 
 ## Cost and cutoff
 
-The default limits one attempt to **18 hours from launch**, including setup and
-data preparation. Using the launcher's example `us-east-1` Linux On-Demand
-rate of $1.006/hour plus a $1.50 non-compute reserve, the estimate is **$19.61**.
-Confirm the actual rate, storage, public IPv4 address, S3, and any transfer or
-tax charges first. Set `G5_HOURLY_USD` to the verified current rate; it is required
-outside `us-east-1`. The launcher's arithmetic guard compares
-`MAX_HOURS × G5_HOURLY_USD + NON_COMPUTE_USD` to `BUDGET_USD` (default $20).
-This is **not** an AWS billing limit; retained S3 data still incurs charges.
+The approved cap is **$100** by default. Use `--max-usd` to set a lower cap
+(greater than $7). The launcher queries the AWS Pricing API for regional
+Linux On-Demand `g5.xlarge` and gp3 prices. If pricing is unavailable, it can
+use only the documented rates below; it refuses to launch in any other region.
 
-The unmeasured A10G training estimate is roughly 18–23 hours **before** data
-preparation and other overhead, so the approved ~$20 may buy **partial
-training**, not completion. The watchdog does not extend the budget. Review the
-checkpoint and actual AWS costs before authorizing any additional attempt.
-`MAX_HOURS` can never exceed 30. A persistent in-instance timer and an
-independent EventBridge Scheduler termination target enforce the deadline;
+| Fallback region | g5.xlarge per hour | gp3 per GB-month |
+| --- | ---: | ---: |
+| `us-east-1` | $1.006 | $0.08 |
+
+The deadline includes the 200 GiB gp3 root disk (using a conservative 28-day
+month), public IPv4 at $0.005/hour, and a fixed $7 reserve for other charges
+and margin. This gives **about 90 hours from launch** in `us-east-1`, including
+setup and data preparation. The unmeasured A10G training estimate is 18–23
+hours before data preparation. The absolute cutoff is kept in the private
+run prefix: a replacement never starts a fresh budget clock.
+
+A persistent in-instance timer and an independent EventBridge Scheduler
+termination target enforce the deadline;
 the latter is scheduled two minutes earlier to allow for Scheduler's minute
 precision. If the external watchdog cannot be confirmed after launch, the
 launcher immediately requests termination. If AWS also refuses that request,
 it prints the instance ID for immediate manual termination.
+
+The cutoff is an operational control, **not an AWS billing guarantee**.
+Confirm rates and watch incurred charges for taxes, transfer and retained S3
+artifacts, which still incur charges after termination. The launcher also
+tries to create a monthly AWS Budget filtered on
+`project=turkish-llm-125m` at the same dollar amount. Enable the `project`
+cost allocation tag in Billing and set `BUDGET_ALERT_EMAIL` to a recipient
+to receive an actual-spend email notification; with no recipient, only the
+budget is created. The alert is advisory, can lag, and does not terminate
+the instance. Missing billing permissions do not block launch.
 
 ## IAM permissions
 
@@ -51,6 +64,8 @@ resources wherever the AWS API supports it):
   list its tags, and create the one-time schedule. The EC2 role can only
   list, read and write its own S3 run prefix. The scheduler role can only
   request termination of correctly tagged instances for that run.
+- **Optional:** `pricing:GetProducts` for live prices and AWS Budgets
+  permissions to create budgets, notifications, and subscribers.
 
 Provisioned resources use the `project=turkish-llm-125m` tag. Scheduler
 supports tags on the schedule group rather than on individual schedules.
@@ -66,7 +81,8 @@ to your current public IPv4 address. Do not commit credentials or private keys.
 ```sh
 export AWS_REGION=us-east-1
 export SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"
-bash aws/launch.sh a10g-001 --launch
+# Optional: export BUDGET_ALERT_EMAIL=your-confirmed-address
+bash aws/launch.sh a10g-001 --launch --max-usd 100
 bash aws/status.sh a10g-001
 # Optional: ssh ubuntu@PUBLIC_IP
 ```
@@ -94,8 +110,8 @@ If a **separately approved** replacement is needed, use the same run ID and
 commit with `LAUNCH_ATTEMPT=2` (increment for each subsequent replacement).
 The script rejects a run with an active instance. The replacement restores
 the stored tokenizer, prepared data and latest checkpoint and resumes only
-if the recorded plan matches. It gets a new deadline and incurs additional
-costs; there is no automatic restart.
+if the recorded plan and cap match and time remains before the original
+deadline. There is no automatic restart.
 
 ```sh
 bash aws/teardown.sh a10g-001

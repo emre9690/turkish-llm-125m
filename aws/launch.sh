@@ -4,39 +4,20 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=aws/common.sh
 source "$script_dir/common.sh"
+# shellcheck source=aws/budget.sh
+source "$script_dir/budget.sh"
 
-[[ $# == 2 && $2 == --launch ]] || die "Usage: bash aws/launch.sh RUN_ID --launch"
+if [[ ${2:-} != --launch || ( $# != 2 && ( $# != 4 || $3 != --max-usd ) ) ]]; then
+    die "Usage: bash aws/launch.sh RUN_ID --launch [--max-usd DOLLARS]"
+fi
 [[ $(aws --version 2>&1) == aws-cli/2.* ]] || die "Install a current AWS CLI v2 (EventBridge Scheduler support is required)"
 : "${AWS_ACCESS_KEY_ID:?Export AWS_ACCESS_KEY_ID}"
 : "${AWS_SECRET_ACCESS_KEY:?Export AWS_SECRET_ACCESS_KEY}"
 : "${SSH_PUBLIC_KEY:?Set SSH_PUBLIC_KEY to the path of your existing SSH public key}"
 [[ -r $SSH_PUBLIC_KEY ]] || die "Cannot read the SSH public key"
-hours=${MAX_HOURS:-18}
 attempt=${LAUNCH_ATTEMPT:-1}
-if [[ ! $hours =~ ^[1-9][0-9]?$ ]] || (( hours > 30 )); then
-    die "MAX_HOURS must be an integer from 1 to 30"
-fi
 [[ $attempt =~ ^[1-9][0-9]{0,3}$ ]] || die "LAUNCH_ATTEMPT must be an integer from 1 to 9999"
-rate=${G5_HOURLY_USD:-}
-if [[ -z $rate && $region == us-east-1 ]]; then rate=1.006; fi
-budget=${BUDGET_USD:-20}
-reserve=${NON_COMPUTE_USD:-1.50}
-estimate=$(python3 - "$hours" "$rate" "$budget" "$reserve" <<'PY'
-from decimal import Decimal, InvalidOperation
-import sys
-
-try:
-    hours, rate, budget, reserve = map(Decimal, sys.argv[1:])
-    if not all(x.is_finite() for x in (hours, rate, budget, reserve)) or min(rate, budget) <= 0 or reserve < 0:
-        raise InvalidOperation
-except InvalidOperation:
-    raise SystemExit("Set a valid G5_HOURLY_USD, BUDGET_USD and NON_COMPUTE_USD for this region")
-estimate = hours * rate + reserve
-if estimate > budget:
-    raise SystemExit(f"Estimated ${estimate:.2f} exceeds budget ${budget:.2f}; lower MAX_HOURS or obtain a higher budget")
-print(f"${estimate:.2f} estimated incl. non-compute reserve (not a billing limit)")
-PY
-)
+budget=$(validate_cap "${4:-100}")
 ssh_ip=$(curl -fsS --max-time 15 https://checkip.amazonaws.com)
 cidr=$(python3 -c 'import ipaddress, sys; print(f"{ipaddress.IPv4Address(sys.argv[1].strip())}/32")' "$ssh_ip")
 commit=$(git -C "$script_dir" rev-parse HEAD)
@@ -56,6 +37,7 @@ init "$1"
 
 active=$(instances 'Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down')
 [[ $(jq length <<< "$active") == 0 ]] || die "Run $run already has an active instance"
+quote=$(runtime_quote "$budget")
 
 parameter=/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id
 ami=$(cloud ssm get-parameter --name "$parameter" --query Parameter.Value --output text)
@@ -94,7 +76,8 @@ policy=$(jq -cn --arg bucket "arn:$partition:s3:::$bucket" --arg prefix "$prefix
     Version:"2012-10-17",Statement:[
         {Effect:"Allow",Action:["s3:ListBucket"],Resource:$bucket,
          Condition:{StringLike:{"s3:prefix":[$prefix,($prefix+"/*")]}}},
-        {Effect:"Allow",Action:["s3:GetObject","s3:PutObject","s3:AbortMultipartUpload"],Resource:($bucket+"/"+$prefix+"/*")}
+        {Effect:"Allow",Action:["s3:GetObject","s3:PutObject","s3:AbortMultipartUpload"],Resource:($bucket+"/"+$prefix+"/*")},
+        {Effect:"Deny",Action:"s3:PutObject",Resource:($bucket+"/"+$prefix+"/cutoff.json")}
     ]}')
 trust='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
 if role_info=$(cloud iam get-role --role-name "$name" --query Role --output json 2>&1); then
@@ -163,7 +146,7 @@ instance_id=
 schedule_created=0
 cleanup() {
     local rc=$?
-    rm -f "$user_data"
+    rm -f "$user_data" "$user_data.budget.json"
     if [[ -n $instance_id ]] && (( ! schedule_created )); then
         printf 'Watchdog is not confirmed; terminating %s immediately\n' "$instance_id" >&2
         cloud ec2 terminate-instances --instance-ids "$instance_id" >/dev/null \
@@ -174,14 +157,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 ensure_watchdog
-deadline=$(date -u -d "+$hours hours" '+%Y-%m-%d %H:%M:%S UTC')
+reserve_deadline "$user_data.budget.json" "$quote"
+deadline=$(date -u -d "@$cutoff" '+%Y-%m-%d %H:%M:%S UTC')
 {
     printf '#!/usr/bin/env bash\nexport AWS_DEFAULT_REGION=%q BUCKET=%q RUN_PREFIX=%q REPO_COMMIT=%q DEADLINE_UTC=%q SOURCE_MODE=%q\n' \
         "$region" "$bucket" "$prefix" "$commit" "$deadline" "$source_mode"
     tail -n +2 "$script_dir/bootstrap.sh"
 } > "$user_data"
 (( $(wc -c < "$user_data") <= 16 * 1024 )) || die "EC2 user data exceeds 16 KiB"
-printf 'Run %s: %s; terminates by %s\n' "$run" "$estimate" "$deadline"
+jq -r --arg run "$run" --arg deadline "$deadline" \
+    '"Run \($run): $\(.cap) cap, $\(.hourly)/h incl. disk and IPv4, $\(.reserve) reserve, terminates by \($deadline)"' \
+    <<< "$quote"
 network=$(jq -cn --arg subnet "$subnet" --arg sg "$sg" \
     '[{DeviceIndex:0,SubnetId:$subnet,Groups:[$sg],AssociatePublicIpAddress:true,DeleteOnTermination:true}]')
 disk=$(jq -cn --arg root "$root" '[{DeviceName:$root,Ebs:{VolumeSize:200,VolumeType:"gp3",Encrypted:true,DeleteOnTermination:true}}]')
@@ -216,6 +202,7 @@ for retry in 1 2 3 4 5 6; do
     sleep 10
 done
 printf 'Instance ID: %s\nArtifacts: s3://%s/%s/\n' "$instance_id" "$bucket" "$prefix"
+create_cost_alert "$budget" || echo "Could not prepare the advisory AWS Budget; watchdog remains active." >&2
 cloud ec2 wait instance-running --instance-ids "$instance_id"
 ip=$(cloud ec2 describe-instances --instance-ids "$instance_id" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 printf 'Public IP: %s\n' "$ip"
