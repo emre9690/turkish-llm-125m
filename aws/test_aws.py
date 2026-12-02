@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,9 +47,17 @@ if tool == "curl":
     else:
         reject("fixture: anonymous GitHub access denied")
 elif tool == "git":
+    real_git = os.environ.get("STUB_REAL_GIT")
     if "rev-parse" in args:
-        emit("false" if "--is-shallow-repository" in args else "b" * 40)
+        if "--show-toplevel" in args:
+            if real_git:
+                os.execv(real_git, [real_git, *args])
+            emit(str(Path.cwd()))
+        else:
+            emit("false" if "--is-shallow-repository" in args else os.environ["REPO_COMMIT"])
     elif "archive" in args:
+        if real_git:
+            os.execv(real_git, [real_git, *args])
         emit("fixture archive")
     elif not (set(args) & {"fetch", "merge-base", "diff"}):
         reject(f"Unexpected git call: {args}")
@@ -276,6 +285,34 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertEqual(shutdown.read_text().strip(), "-h now")
         log = self.cloud / BUCKET / "runs/test/training.log"
         self.assertIn("Bootstrap exit: 0", log.read_text())
+
+    def test_launcher_archive_feeds_bootstrap(self):
+        key = self.work / "test-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        launch = self.shell(AWS / "launch.sh", "test", "--launch", SSH_PUBLIC_KEY=f"{key}.pub",
+                            REPO_COMMIT=commit, STUB_REAL_GIT=real_git)
+        self.assertEqual(launch.returncode, 0, launch.stdout + launch.stderr)
+        command = """
+            source "$1"
+            watchdog() { :; }
+            apt-get() { :; }
+            nvidia-smi() { :; }
+            python3() {
+                mkdir -p "$3/bin"
+                ln -s /bin/true "$3/bin/python"
+            }
+            run_training() { test -s "$1/requirements.txt" && test -s "$1/train.py"; }
+            shutdown() { :; }
+            bootstrap "$2"
+        """
+        work = self.work / "archive-bootstrap"
+        result = self.shell("-c", command, "test", self.cloud / "user-data", work)
+        self.assertEqual(result.returncode, 0, result.stderr + (work / "training.log").read_text())
+        for file in ("requirements.txt", "train_tokenizer.py", "prepare_data.py", "train.py", "sample.py"):
+            self.assertEqual((work / "repo" / file).read_bytes(), (ROOT / file).read_bytes())
 
     def test_bootstrap_cpu_and_s3_resume(self):
         (self.work / "turkish.txt").write_text(

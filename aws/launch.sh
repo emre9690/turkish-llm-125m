@@ -69,7 +69,8 @@ cloud s3api put-public-access-block --bucket "$bucket" --expected-bucket-owner "
     --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
 if [[ $source_mode == archive ]]; then
     printf 'GitHub commit is not anonymously reachable; staging only committed source in the private run prefix.\n'
-    git -C "$script_dir" archive --format=tar.gz "$commit" \
+    repo_root=$(git -C "$script_dir" rev-parse --show-toplevel)
+    git -C "$repo_root" archive --format=tar.gz "$commit" \
         | cloud s3 cp - "s3://$bucket/$prefix/sources/$commit.tar.gz" --only-show-errors
 fi
 policy=$(jq -cn --arg bucket "arn:$partition:s3:::$bucket" --arg prefix "$prefix" '{
