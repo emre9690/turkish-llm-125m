@@ -121,12 +121,14 @@ watchdog() {
     systemctl enable --now turkish-llm-deadline.timer
 }
 
-bootstrap() {
+bootstrap() (
     : "${BUCKET:?Missing launch bucket}" "${RUN_PREFIX:?Missing launch prefix}" \
       "${REPO_COMMIT:?Missing source commit}" "${DEADLINE_UTC:?Missing launch deadline}"
     [[ ${SOURCE_MODE:-} == public || ${SOURCE_MODE:-} == archive ]] \
         || { echo "Run through aws/launch.sh" >&2; return 1; }
-    local work=/opt/turkish-llm-125m log worker='' sync_ready=0
+    work=${1:-/opt/turkish-llm-125m}
+    worker=
+    sync_ready=0
     log="$work/training.log"
     # shellcheck disable=SC2317
     finish() {
@@ -174,7 +176,6 @@ bootstrap() {
     "$py" -m pip install -r "$work/repo/requirements.txt"
     "$py" -c 'import torch; assert torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False), "Expected a working BF16 GPU"'
     run_training "$work/repo" "$work/artifacts" "$py"
-    exit 0
-}
+)
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then bootstrap; fi

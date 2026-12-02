@@ -205,6 +205,31 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertIn("Missing launch deadline", result.stderr)
         self.assertFalse((self.cloud / "calls.jsonl").exists())
 
+    def test_successful_bootstrap_uploads_final_log_and_powers_off(self):
+        command = """
+            source "$1"
+            watchdog() { :; }
+            apt-get() { :; }
+            nvidia-smi() { :; }
+            git() { :; }
+            python3() {
+                mkdir -p "$3/bin"
+                ln -s /bin/true "$3/bin/python"
+            }
+            run_training() { echo 'Training finished'; }
+            shutdown() { printf '%s\n' "$*" > "$SHUTDOWN_PATH"; }
+            bootstrap "$2"
+        """
+        local = self.work / "bootstrap"
+        shutdown = self.work / "shutdown"
+        result = self.shell("-c", command, "test", AWS / "bootstrap.sh", local,
+                            DEADLINE_UTC="2099-01-01 00:00:00 UTC", SOURCE_MODE="public",
+                            SHUTDOWN_PATH=str(shutdown))
+        self.assertEqual(result.returncode, 0, result.stderr + (local / "training.log").read_text())
+        self.assertEqual(shutdown.read_text().strip(), "-h now")
+        log = self.cloud / BUCKET / "runs/test/training.log"
+        self.assertIn("Bootstrap exit: 0", log.read_text())
+
     def test_bootstrap_cpu_and_s3_resume(self):
         (self.work / "turkish.txt").write_text(
             "".join(f"{i}. İstanbul, Iğdır, İzmir ve ışık. Çağdaş Türkçe!\n" for i in range(160)),
