@@ -144,13 +144,33 @@ fi
 user_data=$(mktemp)
 instance_id=
 schedule_created=0
+token="$project-$run-$attempt"
+launch_attempted=0
 cleanup() {
-    local rc=$?
+    local rc=$? matches ids retry
     rm -f "$user_data" "$user_data.budget.json"
-    if [[ -n $instance_id ]] && (( ! schedule_created )); then
-        printf 'Watchdog is not confirmed; terminating %s immediately\n' "$instance_id" >&2
-        cloud ec2 terminate-instances --instance-ids "$instance_id" >/dev/null \
-            || printf 'URGENT: terminate %s manually now\n' "$instance_id" >&2
+    if (( launch_attempted && ! schedule_created )); then
+        ids=()
+        if [[ -n $instance_id ]]; then
+            ids=("$instance_id")
+        else
+            for retry in 1 2 3 4 5; do
+                if matches=$(instances "Name=client-token,Values=$token" \
+                    'Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down'); then
+                    mapfile -t ids < <(jq -r '.[].InstanceId' <<< "$matches")
+                    if (( ${#ids[@]} )); then break; fi
+                fi
+                if (( retry < 5 )); then sleep 3; fi
+            done
+        fi
+        if (( ${#ids[@]} )); then
+            printf 'Watchdog is not confirmed; terminating %s immediately\n' "${ids[*]}" >&2
+            cloud ec2 terminate-instances --instance-ids "${ids[@]}" >/dev/null \
+                || printf 'URGENT: terminate %s manually now\n' "${ids[*]}" >&2
+        else
+            printf 'URGENT: could not confirm whether EC2 launched; check region %s for client token %s\n' \
+                "$region" "$token" >&2
+        fi
     fi
     exit "$rc"
 }
@@ -171,7 +191,7 @@ jq -r --arg run "$run" --arg deadline "$deadline" \
 network=$(jq -cn --arg subnet "$subnet" --arg sg "$sg" \
     '[{DeviceIndex:0,SubnetId:$subnet,Groups:[$sg],AssociatePublicIpAddress:true,DeleteOnTermination:true}]')
 disk=$(jq -cn --arg root "$root" '[{DeviceName:$root,Ebs:{VolumeSize:200,VolumeType:"gp3",Encrypted:true,DeleteOnTermination:true}}]')
-token="$project-$run-$attempt"
+launch_attempted=1
 for retry in 1 2 3 4 5 6; do
     if result=$(cloud ec2 run-instances --image-id "$ami" --instance-type g5.xlarge --count 1 \
         --network-interfaces "$network" --block-device-mappings "$disk" --key-name "$name" \
@@ -184,7 +204,7 @@ for retry in 1 2 3 4 5 6; do
     [[ $result == *InvalidParameterValue* && $result == *"IAM Instance Profile"* && $retry != 6 ]] || die "$result"
     sleep 10
 done
-[[ $result == i-* ]] || die "Unexpected launch response: $result"
+[[ $result =~ ^i-[0-9a-f]+$ ]] || die "Unexpected launch response: $result"
 instance_id=$result
 at=$(date -u -d "$deadline - 2 minutes" +%FT%T)
 target=$(jq -cn --arg instance "$instance_id" --arg role "$watchdog_role" \

@@ -76,13 +76,15 @@ elif tool == "aws":
     elif op == "ec2 describe-instances":
         if "--instance-ids" in args:
             emit("192.0.2.228")
+        elif any(value.startswith("Name=client-token,") for value in args):
+            emit([{"InstanceId": "i-123"}] if os.environ.get("STUB_NO_INSTANCE_ID") else [])
         elif os.environ.get("STUB_ACTIVE"):
             emit([{"InstanceId": "i-123", "State": {"Name": "running"}, "LaunchTime": "2026-01-01"}])
         else:
             emit([])
     elif op == "ec2 run-instances":
         (cloud / "user-data").write_bytes(Path(arg("--user-data").removeprefix("file://")).read_bytes())
-        emit("i-123")
+        emit("None" if os.environ.get("STUB_NO_INSTANCE_ID") else "i-123")
     elif op in {"iam get-role", "iam get-instance-profile"}:
         reject("NoSuchEntity")
     elif op == "iam create-role":
@@ -303,6 +305,15 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("Watchdog is not confirmed; terminating i-123 immediately", failed.stderr)
         self.assertEqual(self.calls()[-1], ["ec2", "terminate-instances", "--instance-ids", "i-123"])
+
+        no_id = self.shell(*launch, **options, STUB_NO_INSTANCE_ID="1")
+        self.assertNotEqual(no_id.returncode, 0)
+        self.assertIn("Unexpected launch response: None", no_id.stderr)
+        self.assertIn("Watchdog is not confirmed; terminating i-123 immediately", no_id.stderr)
+        lookup, terminate = self.calls()[-2:]
+        self.assertIn("Name=client-token,Values=turkish-llm-125m-test-1", lookup)
+        self.assertIn("Name=tag:run,Values=test", lookup)
+        self.assertEqual(terminate, ["ec2", "terminate-instances", "--instance-ids", "i-123"])
 
     def test_status_and_teardown_keep_artifacts(self):
         log = self.cloud / BUCKET / "runs/test/training.log"
