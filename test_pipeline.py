@@ -1,3 +1,4 @@
+from argparse import Namespace
 import json
 import os
 from pathlib import Path
@@ -5,16 +6,36 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 from tokenizers import Tokenizer
 
+from corpus import FINEWEB, documents
 from model import GPT, GPTConfig
 
 ROOT = Path(__file__).resolve().parent
 
 
 class PipelineTest(unittest.TestCase):
+    def test_fineweb_parquet_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "train.parquet"
+            pq.write_table(pa.table({"text": ["", "İstanbul", None, "Iğdır"], "extra": [0] * 4}), path)
+            args = Namespace(text_file=None, dataset=FINEWEB, dataset_config=None,
+                             dataset_split="train", dataset_revision="rev", text_column="text")
+            with path.open("rb") as source, patch("huggingface_hub.HfFileSystem") as filesystem:
+                fs = filesystem.return_value
+                fs.glob.return_value = [str(path)]
+                fs.open.return_value = source
+                stream = documents(args)
+                self.assertEqual(next(stream), "İstanbul")
+                stream.close()
+                self.assertTrue(source.closed)
+                fs.glob.assert_called_once_with(f"datasets/{FINEWEB}@rev/data/tur_Latn/train/*.parquet")
+
     def test_default_parameter_count(self):
         with torch.device("meta"):
             model = GPT(GPTConfig())
@@ -69,7 +90,8 @@ class PipelineTest(unittest.TestCase):
             for key, weights in state["model"].items():
                 torch.testing.assert_close(weights, uninterrupted["model"][key], rtol=0, atol=0)
 
-            text = run("sample.py", "İstanbul", "--max-new-tokens", "4", "--top-k", "1")
+            text = run("sample.py", "İstanbul", "--device", "cpu", "--max-new-tokens", "4",
+                       "--top-k", "1")
             self.assertTrue(text.startswith("İstanbul"))
             bench = run("train.py", *tiny, "--benchmark-steps", "2", "--benchmark-warmup", "1",
                         "--checkpoint", "unused.pt")

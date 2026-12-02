@@ -133,6 +133,8 @@ def train(args):
           flush=True)
     losses = torch.zeros((), device=device)
     synchronize()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     started = perf_counter()
     last_log = start_step
     for step in range(start_step, end):
@@ -191,6 +193,10 @@ def train(args):
             break
     if run:
         run.finish()
+    if device.type == "cuda":
+        allocated = torch.cuda.max_memory_allocated(device) / 1024**3
+        reserved = torch.cuda.max_memory_reserved(device) / 1024**3
+        print(f"CUDA peak: {allocated:.2f} GiB allocated | {reserved:.2f} GiB reserved", flush=True)
 
 
 def main():

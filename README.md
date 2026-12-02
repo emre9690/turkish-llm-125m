@@ -83,20 +83,45 @@ pass over the complete context windows in the train shards. `--compile` is
 optional (allow for its startup costs), as is `--wandb-project NAME` after
 installing `wandb` and authenticating.
 
-The benchmark does not save weights. It reports measured training tokens/s and
-the projected time for the schedule implied by its data or `--steps`. If
-using small pilot data, estimate full-run time yourself as
-`2,500,000,000 / tokens_per_second / 3600` hours. For example:
+The benchmark does not save weights. It reports training tokens/s and the
+projected time for the schedule implied by its data or `--steps`. For pilot
+data, pass `--steps 38147` to project 2.5B tokens at 65,536 tokens/update, or
+calculate `2,500,000,000 / tokens_per_second / 3600` hours.
 
-| Planning scenario (not measured) | Required sustained throughput | 2.5B tokens |
-| --- | ---: | ---: |
-| A10G at 46–58k tokens/s | 46–58k tokens/s | 12–15 h |
-| T4 at 19–29k tokens/s | 19–29k tokens/s | 24–37 h |
+### Measured T4 results
 
-Treat these as throughput scenarios, not a runtime promise. The benchmark and
-training ETA exclude data preparation, setup, evaluation, checkpoint I/O, and
-Spot downtime. A 10k tokens/s result would instead mean about 69 hours of
-training alone.
+On a Tesla T4 with PyTorch 2.6.0/CUDA 12.4, the full 124.5M model used FP16
+with GradScaler and no compilation. The pilot had 5M training tokens and
+100k validation tokens streamed from [FineWeb-2 Turkish at revision
+`af9c133`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/tree/af9c13333eb981300149d5ca60a8e9d659b276b9).
+Each test kept 65,536 tokens per update, with 2 warmup and 4 timed updates.
+
+| Sequences per microbatch | Grad accumulation | Tokens/s | GPU peak allocated / reserved |
+| ---: | ---: | ---: | ---: |
+| 2 | 32 | 17,977 | 3.73 / 4.12 GiB |
+| 4 | 16 | 19,390 | 5.33 / 5.91 GiB |
+| 8 | 8 | **19,946** | 8.53 / 11.03 GiB |
+| 16 | 4 | Out of memory | — |
+
+Microbatch 8 was fastest in this test; use `--batch-size 8 --grad-accum 8`
+to match it, or keep the default 4/16 for more memory headroom. A separate
+200-update pilot using microbatch 8 and accumulation 2 processed about
+19.3k tokens/s. Mean training loss went from 9.46 (updates 1–20) to 8.49
+(updates 181–200); validation loss went from 8.77 (step 50) to 8.38 (step 200).
+That checks the training loop, not the quality of a finished model.
+
+- **T4:** About **35 hours** of training for 2.5B tokens at 19,946 tokens/s.
+- **A10G:** About **18 hours** if throughput scales with dense FP16 Tensor
+  Core performance ([NVIDIA A10: 125 TFLOPS][a10] vs. [T4: 65 TFLOPS][t4]).
+  The A10 is a proxy for the AWS A10G, not a measurement; at 1.5× the T4
+  throughput instead of 1.92×, it would take about 23 hours. Benchmark the
+  actual AWS instance before committing to a full run.
+
+These estimates exclude data preparation, setup, evaluation, checkpoint I/O,
+and Spot downtime.
+
+[a10]: https://www.nvidia.com/en-us/data-center/products/a10-gpu/
+[t4]: https://www.nvidia.com/en-us/data-center/tesla-t4/
 
 Training periodically atomically replaces `artifacts/ckpt.pt` with model and
 optimizer state, including the FP16 scaler. Ctrl-C or SIGTERM requests a

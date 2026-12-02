@@ -25,15 +25,42 @@ def documents(args):
                     yield text
         return
 
+    config = args.dataset_config or ("tur_Latn" if args.dataset == FINEWEB else None)
+    if args.dataset == FINEWEB:
+        yield from fineweb_documents(config, args.dataset_split, args.dataset_revision,
+                                     args.text_column)
+        return
+
     from datasets import load_dataset
 
-    config = args.dataset_config or ("tur_Latn" if args.dataset == FINEWEB else None)
     dataset = load_dataset(args.dataset, config, split=args.dataset_split,
                            revision=args.dataset_revision, streaming=True)
     for record in dataset:
         text = record[args.text_column]
         if isinstance(text, str) and text.strip():
             yield text
+
+
+def fineweb_documents(config, split, revision, column):
+    from huggingface_hub import HfFileSystem
+    from pyarrow.parquet import ParquetFile
+
+    fs = HfFileSystem()
+    repo = f"datasets/{FINEWEB}"
+    if revision:
+        repo += f"@{revision}"
+    pattern = f"{repo}/data/{config}/{split}/*.parquet"
+    paths = sorted(fs.glob(pattern))
+    if not paths:
+        raise ValueError(f"No Parquet shards found at {pattern}")
+    for path in paths:
+        with fs.open(path, "rb", cache_type="readahead") as source, ParquetFile(source) as parquet:
+            if column not in parquet.schema_arrow.names:
+                raise ValueError(f"Column {column!r} not found in {path}")
+            for batch in parquet.iter_batches(batch_size=1024, columns=[column], use_threads=False):
+                for text in batch.column(0).to_pylist():
+                    if isinstance(text, str) and text.strip():
+                        yield text
 
 
 def batches(source, size):
