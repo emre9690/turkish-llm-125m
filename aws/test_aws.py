@@ -201,6 +201,16 @@ class AWSOfflineTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.cloud / "calls.jsonl").read_text().splitlines()]
 
+    def test_frankfurt_pricing_fallback(self):
+        command = 'source "$1"; source "$2"; runtime_quote 100.00'
+        result = self.shell("-c", command, "test", AWS / "common.sh", AWS / "budget.sh",
+                            AWS_REGION="eu-central-1", STUB_NO_PRICING="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("documented eu-central-1 on-demand price fallback", result.stderr)
+        quote = json.loads(result.stdout)
+        self.assertEqual(quote["hourly"], "1.291334")
+        self.assertEqual(quote["seconds"], 259266)
+
     def test_bootstrap_requires_launcher_configuration(self):
         result = self.shell(AWS / "bootstrap.sh", DEADLINE_UTC="", SOURCE_MODE="")
         self.assertNotEqual(result.returncode, 0)

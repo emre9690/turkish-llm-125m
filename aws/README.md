@@ -18,13 +18,18 @@ use only the documented rates below; it refuses to launch in any other region.
 | Fallback region | g5.xlarge per hour | gp3 per GB-month |
 | --- | ---: | ---: |
 | `us-east-1` | $1.006 | $0.08 |
+| `eu-central-1` (Frankfurt) | [$1.258][frankfurt-ec2] | [$0.0952][frankfurt-gp3] |
+
+[frankfurt-ec2]: https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/EU%20%28Frankfurt%29/Linux/index.json
+[frankfurt-gp3]: https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/eu-central-1/index.csv
 
 The deadline includes the 200 GiB gp3 root disk (using a conservative 28-day
 month), public IPv4 at $0.005/hour, and a fixed $7 reserve for other charges
-and margin. This gives **about 90 hours from launch** in `us-east-1`, including
-setup and data preparation. The unmeasured A10G training estimate is 18–23
-hours before data preparation. The absolute cutoff is kept in the private
-run prefix: a replacement never starts a fresh budget clock.
+and margin. This gives **about 90 hours from launch** in `us-east-1` and
+**72 hours in `eu-central-1`**, including setup and data preparation. The
+unmeasured A10G training estimate is 18–23 hours before data preparation.
+The absolute cutoff is kept in the private run prefix: a replacement never
+starts a fresh budget clock.
 
 A persistent in-instance timer and an independent EventBridge Scheduler
 termination target enforce the deadline;
