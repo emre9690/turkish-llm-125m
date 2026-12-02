@@ -256,6 +256,46 @@ class AWSOfflineTest(unittest.TestCase):
         self.assertIn("Resuming at step 2", log)
         self.assertNotIn("Streaming and preparing", log)
 
+    def test_final_checkpoint_cannot_be_overwritten_by_periodic_upload(self):
+        command = """
+            source "$1"
+            work=$2
+            push_object() {
+                if [[ $2 == ckpt.pt ]]; then
+                    if [[ $(<"$1") == older ]]; then
+                        touch "$work/started"
+                        for i in {1..100}; do
+                            if [[ -f $work/release ]]; then break; fi
+                            sleep .01
+                        done
+                    fi
+                    cp "$1" "$work/published"
+                fi
+            }
+            mkdir "$work/artifacts"
+            echo older > "$work/artifacts/ckpt.pt"
+            touch "$work/training.log"
+            sync_live "$work/training.log" "$work/artifacts" "$work" &
+            periodic=$!
+            for i in {1..100}; do
+                if [[ -f $work/started ]]; then break; fi
+                sleep .01
+            done
+            test -f "$work/started"
+            echo newer > "$work/ckpt.tmp"
+            mv "$work/ckpt.tmp" "$work/artifacts/ckpt.pt"
+            with_sync_lock "$work" upload_checkpoint "$work/artifacts" "$work" &
+            final=$!
+            sleep .1
+            test ! -f "$work/published"
+            touch "$work/release"
+            wait "$periodic" "$final"
+            cat "$work/published"
+        """
+        result = self.shell("-c", command, "test", AWS / "bootstrap.sh", self.work)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "newer")
+
     def test_launcher_arms_off_instance_watchdog_or_terminates(self):
         key = self.work / "test-key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)

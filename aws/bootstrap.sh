@@ -24,31 +24,41 @@ maybe_pull() {
     esac
 }
 
-sync_live() (
-    local log=$1 artifacts=$2 state_dir=$3 signature previous rc=0
-    exec 9>"$state_dir/sync.lock"
-    flock 9
-    cp "$log" "$state_dir/log.snapshot" \
-        && push_object "$state_dir/log.snapshot" training.log || rc=1
-    if [[ -f $artifacts/ckpt.pt ]]; then
-        rm -f "$state_dir/ckpt.snapshot"
-        if ln "$artifacts/ckpt.pt" "$state_dir/ckpt.snapshot"; then
-            signature=$(stat -c '%i:%s:%y' "$state_dir/ckpt.snapshot")
-            previous=$(cat "$state_dir/checkpoint.last" 2>/dev/null || true)
-            if [[ $signature != "$previous" ]]; then
-                if push_object "$state_dir/ckpt.snapshot" ckpt.pt; then
-                    printf '%s\n' "$signature" > "$state_dir/checkpoint.last"
-                else
-                    rc=1
-                fi
-            fi
-            rm -f "$state_dir/ckpt.snapshot"
+with_sync_lock() (
+    local state_dir=$1
+    shift
+    exec 9>"$state_dir/sync.lock" || return 1
+    flock 9 || return 1
+    "$@"
+)
+
+upload_checkpoint() {
+    local artifacts=$1 state_dir=$2 signature previous rc=0
+    [[ -f $artifacts/ckpt.pt ]] || return 0
+    rm -f "$state_dir/ckpt.snapshot"
+    ln "$artifacts/ckpt.pt" "$state_dir/ckpt.snapshot" || return 1
+    signature=$(stat -c '%i:%s:%y' "$state_dir/ckpt.snapshot") || return 1
+    previous=$(cat "$state_dir/checkpoint.last" 2>/dev/null || true)
+    if [[ $signature != "$previous" ]]; then
+        if push_object "$state_dir/ckpt.snapshot" ckpt.pt; then
+            printf '%s\n' "$signature" > "$state_dir/checkpoint.last"
         else
             rc=1
         fi
     fi
+    rm -f "$state_dir/ckpt.snapshot"
     return "$rc"
-)
+}
+
+sync_live_locked() {
+    local log=$1 artifacts=$2 state_dir=$3 rc=0
+    cp "$log" "$state_dir/log.snapshot" \
+        && push_object "$state_dir/log.snapshot" training.log || rc=1
+    upload_checkpoint "$artifacts" "$state_dir" || rc=1
+    return "$rc"
+}
+
+sync_live() { with_sync_lock "$3" sync_live_locked "$@"; }
 
 run_training() {
     local repo=$1 artifacts=$2 py=$3
@@ -93,7 +103,9 @@ run_training() {
     echo "Starting GPT training"
     "$py" -u "$repo/train.py" --device cuda --precision bf16 --batch-size 8 --grad-accum 8 \
         --data "$data" --checkpoint "$checkpoint" "${resume[@]}"
-    push_object "$checkpoint" ckpt.pt
+    local state_dir
+    state_dir=$(dirname -- "$artifacts")
+    with_sync_lock "$state_dir" upload_checkpoint "$artifacts" "$state_dir"
     "$py" - "$checkpoint" "$artifacts/model.pt" <<'PY'
 import sys
 import torch
@@ -151,7 +163,7 @@ bootstrap() (
     export AWS_PAGER="" DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4
     apt-get update -qq
     apt-get install -y -qq git python3-venv awscli
-    export -f remote push_object sync_live
+    export -f remote push_object with_sync_lock upload_checkpoint sync_live_locked sync_live
     sync_ready=1
     (
         while true; do
