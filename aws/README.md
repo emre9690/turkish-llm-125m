@@ -100,6 +100,12 @@ as the launcher. Otherwise the launcher stages a Git archive of that
 committed source to the private run prefix; the instance does not need
 GitHub credentials.
 
+If EC2 rejects a subnet with `InsufficientInstanceCapacity` or `Unsupported`,
+the launcher tries the next public default subnet that offers `g5.xlarge`.
+An ambiguous response stops the launch and triggers a lookup for cleanup
+instead of trying another subnet. Retrying a failed launch with the same
+run ID keeps the original deadline.
+
 Bootstrap pins the measured FineWeb-2 Turkish revision, prepares 2.5B train
 tokens, and starts single-GPU BF16 training with microbatch 8 and accumulation
 8 (65,536 tokens/update). Data is prepared on EC2 and synced before training.

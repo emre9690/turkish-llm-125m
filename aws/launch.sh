@@ -51,9 +51,9 @@ available=$(cloud ec2 describe-instance-type-offerings --location-type availabil
     --filters Name=instance-type,Values=g5.xlarge --query 'InstanceTypeOfferings[].Location' --output json)
 subnets=$(cloud ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" Name=default-for-az,Values=true \
     Name=state,Values=available Name=map-public-ip-on-launch,Values=true --query Subnets --output json)
-subnet=$(jq -er --argjson offered "$available" 'sort_by(.AvailabilityZone)[] | select(.AvailabilityZone as $az | $offered | index($az)) | .SubnetId' \
-    <<< "$subnets" | sed -n '1p')
-[[ $subnet == subnet-* ]] || die "No public default subnet in a g5.xlarge availability zone"
+candidates=$(jq -r --argjson offered "$available" 'sort_by(.AvailabilityZone)[] |
+    select(.AvailabilityZone as $az | $offered | index($az)) | [.SubnetId, .AvailabilityZone] | @tsv' <<< "$subnets")
+[[ -n $candidates ]] || die "No public default subnet in a g5.xlarge availability zone"
 
 if head=$(cloud s3api head-bucket --bucket "$bucket" --expected-bucket-owner "$account" 2>&1); then
     owned_bucket
@@ -144,7 +144,7 @@ fi
 user_data=$(mktemp)
 instance_id=
 schedule_created=0
-token="$project-$run-$attempt"
+token=
 launch_attempted=0
 cleanup() {
     local rc=$? matches ids retry
@@ -188,24 +188,39 @@ deadline=$(date -u -d "@$cutoff" '+%Y-%m-%d %H:%M:%S UTC')
 jq -r --arg run "$run" --arg deadline "$deadline" \
     '"Run \($run): $\(.cap) cap, $\(.hourly)/h incl. disk and IPv4, $\(.reserve) reserve, terminates by \($deadline)"' \
     <<< "$quote"
-network=$(jq -cn --arg subnet "$subnet" --arg sg "$sg" \
-    '[{DeviceIndex:0,SubnetId:$subnet,Groups:[$sg],AssociatePublicIpAddress:true,DeleteOnTermination:true}]')
 disk=$(jq -cn --arg root "$root" '[{DeviceName:$root,Ebs:{VolumeSize:200,VolumeType:"gp3",Encrypted:true,DeleteOnTermination:true}}]')
-launch_attempted=1
-for retry in 1 2 3 4 5 6; do
-    if result=$(cloud ec2 run-instances --image-id "$ami" --instance-type g5.xlarge --count 1 \
-        --network-interfaces "$network" --block-device-mappings "$disk" --key-name "$name" \
-        --iam-instance-profile "Name=$name" --instance-initiated-shutdown-behavior terminate \
-        --metadata-options HttpTokens=required,HttpEndpoint=enabled \
-        --tag-specifications "ResourceType=instance,$tags" "ResourceType=volume,$tags" "ResourceType=network-interface,$tags" \
-        --client-token "$token" --user-data "file://$user_data" --query 'Instances[0].InstanceId' --output text 2>&1); then
-        break
-    fi
-    [[ $result == *InvalidParameterValue* && $result == *"IAM Instance Profile"* && $retry != 6 ]] || die "$result"
-    sleep 10
-done
-[[ $result =~ ^i-[0-9a-f]+$ ]] || die "Unexpected launch response: $result"
-instance_id=$result
+while IFS=$'\t' read -r subnet zone; do
+    [[ $subnet == subnet-* ]] || die "Invalid subnet in $zone: $subnet"
+    token=$(printf '%s\n' "$project" "$run" "$attempt" "$subnet" | sha256sum)
+    token=${token%% *}
+    network=$(jq -cn --arg subnet "$subnet" --arg sg "$sg" \
+        '[{DeviceIndex:0,SubnetId:$subnet,Groups:[$sg],AssociatePublicIpAddress:true,DeleteOnTermination:true}]')
+    for retry in 1 2 3 4 5 6; do
+        (( cutoff > $(date -u +%s) + 120 )) || die "This run's dollar-cap deadline is too close to launch"
+        launch_attempted=1
+        if result=$(cloud ec2 run-instances --image-id "$ami" --instance-type g5.xlarge --count 1 \
+            --network-interfaces "$network" --block-device-mappings "$disk" --key-name "$name" \
+            --iam-instance-profile "Name=$name" --instance-initiated-shutdown-behavior terminate \
+            --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+            --tag-specifications "ResourceType=instance,$tags" "ResourceType=volume,$tags" "ResourceType=network-interface,$tags" \
+            --client-token "$token" --user-data "file://$user_data" --query 'Instances[0].InstanceId' --output text 2>&1); then
+            [[ $result =~ ^i-[0-9a-f]+$ ]] || die "Unexpected launch response: $result"
+            instance_id=$result
+            break 2
+        fi
+        case "$result" in
+            *"An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation"*|\
+            *"An error occurred (Unsupported) when calling the RunInstances operation"*)
+                launch_attempted=0
+                printf 'EC2 rejected %s (%s): %s\n' "$zone" "$subnet" "$result" >&2
+                break
+                ;;
+        esac
+        [[ $result == *InvalidParameterValue* && $result == *"IAM Instance Profile"* && $retry != 6 ]] || die "$result"
+        sleep 10
+    done
+done <<< "$candidates"
+[[ -n $instance_id ]] || die "EC2 rejected all offered g5.xlarge subnets"
 at=$(date -u -d "$deadline - 2 minutes" +%FT%T)
 target=$(jq -cn --arg instance "$instance_id" --arg role "$watchdog_role" \
     --arg target "arn:$partition:scheduler:::aws-sdk:ec2:terminateInstances" \
