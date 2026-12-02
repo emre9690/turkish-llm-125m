@@ -138,7 +138,7 @@ bootstrap() (
       "${REPO_COMMIT:?Missing source commit}" "${DEADLINE_UTC:?Missing launch deadline}"
     [[ ${SOURCE_MODE:-} == public || ${SOURCE_MODE:-} == archive ]] \
         || { echo "Run through aws/launch.sh" >&2; return 1; }
-    work=${1:-/opt/turkish-llm-125m}
+    work=$1
     worker=
     sync_ready=0
     log="$work/training.log"
@@ -190,4 +190,4 @@ bootstrap() (
     run_training "$work/repo" "$work/artifacts" "$py"
 )
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then bootstrap; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then bootstrap /opt/turkish-llm-125m; fi
