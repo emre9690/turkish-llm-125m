@@ -61,6 +61,9 @@ smaller targets if the stream runs out. Pin the dataset revision to repeat a run
 
 ## Benchmark, train and sample
 
+For zero-shot evaluations of the published model against Turkish GPT-2
+peers, see [the Turkish base-model benchmark](EVAL.md).
+
 ```sh
 # Steady-state speed with full model dimensions and real training updates:
 python train.py --device cuda --benchmark-warmup 5 --benchmark-steps 20
