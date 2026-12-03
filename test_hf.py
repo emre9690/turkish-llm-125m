@@ -64,6 +64,11 @@ class HuggingFaceTest(unittest.TestCase):
                 with self.assertRaisesRegex(gr.Error, "Metin çok uzun"):
                     continue_text("İstanbul " * cfg.context, 3)
 
+            original_tokenizer = tokenizer_path.read_bytes()
+            export_model(checkpoint, tokenizer_path, root)
+            self.assertEqual(tokenizer_path.read_bytes(), original_tokenizer)
+            self.assertEqual(AutoTokenizer.from_pretrained(root).eos_token, EOS)
+
             tokenizer_path.write_text("wrong tokenizer", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Tokenizer does not match"):
                 export_model(checkpoint, tokenizer_path, output)

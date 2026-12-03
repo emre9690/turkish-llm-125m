@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 
 from huggingface_hub import HfApi
 from tokenizers import Tokenizer
@@ -85,8 +86,13 @@ def export_model(checkpoint, tokenizer_path, output):
 
     output.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output, safe_serialization=True)
-    fast.save_pretrained(output)
-    shutil.copyfile(tokenizer_path, output / "tokenizer.json")
+    with TemporaryDirectory(dir=output) as staging:
+        fast.save_pretrained(staging)
+        for name in ("tokenizer_config.json", "special_tokens_map.json"):
+            shutil.copyfile(Path(staging) / name, output / name)
+    destination = output / "tokenizer.json"
+    if not destination.exists() or not destination.samefile(tokenizer_path):
+        shutil.copyfile(tokenizer_path, destination)
     shutil.copyfile(HF / "model-card.md", output / "README.md")
 
 
