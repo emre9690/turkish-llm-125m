@@ -13,6 +13,44 @@ from unittest.mock import patch
     "install hf/space/requirements.txt to test the Hugging Face export",
 )
 class HuggingFaceTest(unittest.TestCase):
+    @unittest.skipUnless(find_spec("onnxruntime"), "install optimum-onnx[onnxruntime]")
+    def test_browser_export_supports_cached_generation(self):
+        import numpy as np
+        from onnxruntime import InferenceSession, SessionOptions
+        from transformers import GPT2Config, GPT2LMHeadModel
+
+        from hf.export_onnx import export_onnx
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            config = GPT2Config(vocab_size=64, n_positions=16, n_embd=16,
+                                n_head=2, n_layer=1, eos_token_id=0, pad_token_id=0)
+            GPT2LMHeadModel(config).save_pretrained(model_dir)
+            artifacts = export_onnx(model_dir)
+            self.assertEqual({path.name for path in artifacts.iterdir()},
+                             {"model.onnx", "model_quantized.onnx"})
+            options = SessionOptions()
+            options.intra_op_num_threads = 1
+            decoder = InferenceSession(str(artifacts / "model_quantized.onnx"),
+                                       sess_options=options, providers=["CPUExecutionProvider"])
+            cache = np.zeros((1, 2, 0, 8), dtype=np.float32)
+            logits, key, value = decoder.run(None, {
+                "input_ids": np.array([[2, 3]], dtype=np.int64),
+                "attention_mask": np.ones((1, 2), dtype=np.int64),
+                "position_ids": np.array([[0, 1]], dtype=np.int64),
+                "past_key_values.0.key": cache, "past_key_values.0.value": cache,
+            })
+            self.assertEqual(logits.shape, (1, 2, 64))
+            logits, key, value = decoder.run(None, {
+                "input_ids": np.array([[4]], dtype=np.int64),
+                "attention_mask": np.ones((1, 3), dtype=np.int64),
+                "position_ids": np.array([[2]], dtype=np.int64),
+                "past_key_values.0.key": key, "past_key_values.0.value": value,
+            })
+            self.assertEqual(logits.shape, (1, 1, 64))
+            self.assertTrue(np.isfinite(logits).all())
+            self.assertEqual(key.shape, (1, 2, 3, 8))
+
     def test_export_and_generate_on_cpu(self):
         import gradio as gr
         from tokenizers import Tokenizer, models, pre_tokenizers

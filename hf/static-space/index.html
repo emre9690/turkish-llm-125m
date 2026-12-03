@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Türkçe Metin Tamamlama</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #271817; background: #fdf6ef; }
+    main { max-width: 46rem; margin: 2rem auto; padding: 0 1.2rem; }
+    header p { margin-top: 0; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); line-height: 1.15; margin: 0 0 .55rem; }
+    form, section { background: #fff; border: 1px solid #e6d8cd; border-radius: .85rem; padding: 1.1rem; margin: 1rem 0; }
+    label, h2 { display: block; font-size: 1rem; font-weight: 700; margin: 0 0 .45rem; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 5rem; resize: vertical; }
+    textarea, button { font: inherit; border: 1px solid #ab948b; border-radius: .45rem; padding: .55rem .75rem; }
+    button { background: #fff7f0; color: #4d2219; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    button[type="submit"] { background: #a13122; border-color: #a13122; color: white; font-weight: 700; }
+    :focus-visible { outline: .18rem solid #874520; outline-offset: .12rem; }
+    .examples { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem; margin: .6rem 0 .9rem; }
+    .examples button { padding: .22rem .55rem; font-size: .88rem; }
+    #status { margin: .6rem 0 0; color: #654941; font-size: .92rem; }
+    progress { display: block; width: 100%; margin-top: .4rem; accent-color: #a13122; }
+    [hidden] { display: none; }
+    #output { min-height: 4rem; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    a { color: #84291c; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Türkçe Metin Tamamlama</h1>
+      <p>Bir Türkçe cümle veya paragrafın başlangıcını yazın. Bu bir sohbet botu değil, metin tamamlayan bir temel modeldir.</p>
+    </header>
+    <form id="generator">
+      <label for="prompt">Başlangıç metni</label>
+      <textarea id="prompt" placeholder="İstanbul'da bir sabah…" required></textarea>
+      <div class="examples" aria-label="Örnek başlangıçlar">
+        <span>Örnekler:</span>
+        <button type="button" class="example">İstanbul'da bir sabah</button>
+        <button type="button" class="example">Türkiye'nin en güzel kıyılarından biri</button>
+      </div>
+      <button type="submit" id="generate">Devamını yaz</button>
+      <p id="status" role="status">İlk kullanımda model tarayıcınıza indirilir.</p>
+      <progress id="progress" max="100" aria-label="Model indirme ilerlemesi" hidden></progress>
+    </form>
+    <section aria-labelledby="output-label">
+      <h2 id="output-label">Modelin yazdığı devam</h2>
+      <p id="output" aria-live="polite"></p>
+    </section>
+    <a href="https://huggingface.co/eozer1/turkish-llm-125m">Türkçe 125M model kartı</a>
+  </main>
+  <script type="module">
+    const modelId = "eozer1/turkish-llm-125m";
+    const form = document.querySelector("#generator");
+    const prompt = document.querySelector("#prompt");
+    const generate = document.querySelector("#generate");
+    const status = document.querySelector("#status");
+    const progress = document.querySelector("#progress");
+    const output = document.querySelector("#output");
+    let tokenizer, model;
+
+    for (const example of document.querySelectorAll(".example")) {
+      example.addEventListener("click", () => {
+        prompt.value = example.textContent;
+        prompt.focus();
+      });
+    }
+
+    async function loadModel() {
+      status.textContent = "Model indiriliyor ve hazırlanıyor…";
+      progress.hidden = false;
+      progress.removeAttribute("value");
+      const { AutoTokenizer, AutoModelForCausalLM, env } = await import(
+        "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js"
+      );
+      env.allowLocalModels = false;
+      env.backends.onnx.wasm.numThreads = 1;
+      [tokenizer, model] = await Promise.all([
+        AutoTokenizer.from_pretrained(modelId),
+        AutoModelForCausalLM.from_pretrained(modelId, {
+          dtype: "q8",
+          device: "wasm",
+          progress_callback(event) {
+            if (event.file !== "onnx/model_quantized.onnx" || event.status !== "progress") return;
+            const percent = Math.floor(event.progress);
+            if (!Number.isFinite(percent)) return;
+            progress.value = percent;
+            status.textContent = percent < 100 ? `Model indiriliyor… %${percent}` : "Model hazırlanıyor…";
+          },
+        }),
+      ]);
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const text = prompt.value;
+      if (!text.trim()) {
+        status.textContent = "Önce bir Türkçe metin yazın.";
+        return;
+      }
+      generate.disabled = true;
+      output.textContent = "";
+      try {
+        if (!model) await loadModel();
+        progress.hidden = true;
+        const inputs = tokenizer(text, { add_special_tokens: false });
+        const count = inputs.input_ids.dims[1];
+        const available = model.config.n_positions - count;
+        if (available < 1) {
+          status.textContent = "Metin çok uzun. Lütfen daha kısa bir başlangıç yazın.";
+          return;
+        }
+        status.textContent = "Metin yazılıyor…";
+        const tokens = await model.generate({
+          ...inputs, max_new_tokens: Math.min(48, available), do_sample: true,
+          temperature: 0.85, top_k: 50, top_p: 0.93, repetition_penalty: 1.12,
+        });
+        const continuationIds = tokens.tolist()[0].slice(count);
+        const continuation = continuationIds.length
+          ? tokenizer.decode(continuationIds, { skip_special_tokens: true }) : "";
+        output.textContent = continuation.trim() ? continuation : "Model bu metni bitirdi. Başka bir başlangıç deneyin.";
+        status.textContent = "Tamamlandı.";
+      } catch (error) {
+        console.error(error);
+        status.textContent = "Model çalıştırılamadı. Bağlantınızı kontrol edip tekrar deneyin.";
+      } finally {
+        progress.hidden = true;
+        generate.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
