@@ -40,6 +40,28 @@ class StaticPublishTest(unittest.TestCase):
     "install hf/space/requirements.txt to test the Hugging Face export",
 )
 class HuggingFaceTest(unittest.TestCase):
+    def test_legacy_gradio_publish_uses_distinct_space(self):
+        from hf.publish import publish
+
+        model_repo = "test/turkish-llm-125m"
+        with patch("hf.publish.HfApi") as api_type:
+            api = api_type.return_value
+            api.model_info.return_value.private = False
+            api.model_info.return_value.gated = False
+            api.space_info.return_value.private = False
+            api.space_info.return_value.sdk = "gradio"
+            publish(Path("model"), model_repo, None, "test-token")
+            api.create_repo.assert_called_with(
+                f"{model_repo}-gradio", repo_type="space", space_sdk="gradio",
+                private=False, exist_ok=True,
+            )
+
+            api.upload_folder.reset_mock()
+            api.space_info.return_value.sdk = "static"
+            with self.assertRaisesRegex(ValueError, "public Gradio Space"):
+                publish(Path("model"), model_repo, f"{model_repo}-demo", "test-token")
+            api.upload_folder.assert_not_called()
+
     @unittest.skipUnless(find_spec("onnxruntime"), "install optimum-onnx[onnxruntime]")
     def test_browser_export_supports_cached_generation(self):
         import numpy as np

@@ -49,10 +49,10 @@ write access to the target model and Space, and run:
 ```sh
 python -m hf.publish --checkpoint ~/hf_work/model.pt \
   --tokenizer ~/hf_work/tokenizer.json --output ~/hf_work/model \
-  --publish --model-repo YOUR_ACCOUNT/turkish-llm-125m \
-  --space-repo YOUR_ACCOUNT/turkish-llm-125m-demo
+  --publish --model-repo YOUR_ACCOUNT/turkish-llm-125m
 ```
 
-The command uploads a public model and a public Gradio Space. Hugging Face
-requires PRO to create a Gradio Space on its CPU Basic tier. The command sets
-`MODEL_REPO_ID` on the Space so the running demo does not need a token.
+The Gradio Space defaults to `YOUR_ACCOUNT/turkish-llm-125m-gradio`, separate
+from the Static Space. If you specify `--space-repo`, it must be a public
+Gradio Space or a new ID. Hugging Face requires PRO for Gradio on CPU Basic.
+The command sets `MODEL_REPO_ID` so the running demo does not need a token.

@@ -97,12 +97,16 @@ def export_model(checkpoint, tokenizer_path, output):
 
 
 def publish(output, model_repo, space_repo, token):
+    space_repo = space_repo or f"{model_repo}-gradio"
     api = HfApi(token=token)
     api.create_repo(model_repo, repo_type="model", private=False, exist_ok=True)
     api.create_repo(space_repo, repo_type="space", space_sdk="gradio", private=False, exist_ok=True)
     model_info = api.model_info(model_repo)
-    if model_info.private or model_info.gated or api.space_info(space_repo).private:
-        raise ValueError("The model and Space must already be public and ungated")
+    space_info = api.space_info(space_repo)
+    if model_info.private or model_info.gated:
+        raise ValueError("The model must already be public and ungated")
+    if space_info.private or space_info.sdk != "gradio":
+        raise ValueError("The demo requires a public Gradio Space")
 
     api.upload_folder(
         folder_path=output, repo_id=model_repo, repo_type="model",
@@ -126,11 +130,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--model-repo")
-    parser.add_argument("--space-repo")
+    parser.add_argument("--space-repo", help="Defaults to the model repo ID with a -gradio suffix")
     args = parser.parse_args()
     token = os.environ.get("HF_TOKEN")
-    if args.publish and not (token and args.model_repo and args.space_repo):
-        parser.error("--publish requires HF_TOKEN, --model-repo, and --space-repo")
+    if args.publish and not (token and args.model_repo):
+        parser.error("--publish requires HF_TOKEN and --model-repo")
     torch.set_num_threads(2)
     export_model(args.checkpoint, args.tokenizer, args.output)
     if args.publish:
