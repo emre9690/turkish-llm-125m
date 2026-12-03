@@ -52,6 +52,7 @@
   </main>
   <script type="module">
     const modelId = "eozer1/turkish-llm-125m";
+    const modelRevision = "main";
     const form = document.querySelector("#generator");
     const prompt = document.querySelector("#prompt");
     const generate = document.querySelector("#generate");
@@ -77,8 +78,9 @@
       env.allowLocalModels = false;
       env.backends.onnx.wasm.numThreads = 1;
       [tokenizer, model] = await Promise.all([
-        AutoTokenizer.from_pretrained(modelId),
+        AutoTokenizer.from_pretrained(modelId, { revision: modelRevision }),
         AutoModelForCausalLM.from_pretrained(modelId, {
+          revision: modelRevision,
           dtype: "q8",
           device: "wasm",
           progress_callback(event) {

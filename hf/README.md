@@ -30,20 +30,15 @@ python -m hf.export_onnx ~/hf_work/model
 
 With `HF_TOKEN` set to a write token, upload the `onnx/` directory to the
 existing public model repo. This keeps the safetensors, config, and tokenizer
-files already at the root. For a different model repo, update the model ID
-and model-card link in `hf/static-space/index.html` before uploading.
+files already at the root. The publisher pins the Space to the uploaded
+model commit so browsers don't reuse an older download from `main`. The
+local HTML still uses `main` when opened without publishing.
 
 ```sh
-hf upload eozer1/turkish-llm-125m ~/hf_work/model/onnx onnx
-python - <<'PY'
-from huggingface_hub import HfApi
-
-api = HfApi()
-space = "eozer1/turkish-llm-125m-demo"
-api.create_repo(space, repo_type="space", space_sdk="static", private=False, exist_ok=True)
-api.upload_folder(repo_id=space, repo_type="space", folder_path="hf/static-space")
-PY
+python -m hf.publish_static ~/hf_work/model
 ```
+
+Use `--model-repo` and `--space-repo` to deploy under a different account.
 
 ## Optional Gradio demo
 

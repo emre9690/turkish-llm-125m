@@ -5,7 +5,34 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+
+class StaticPublishTest(unittest.TestCase):
+    def test_space_pins_uploaded_model_revision(self):
+        from hf.publish_static import publish_static
+
+        api = Mock()
+        api.model_info.return_value.private = False
+        api.model_info.return_value.gated = False
+        api.space_info.return_value.private = False
+        api.space_info.return_value.sdk = "static"
+        revision = "a" * 40
+
+        def upload(**kwargs):
+            if kwargs.get("repo_type") == "space":
+                html = (kwargs["folder_path"] / "index.html").read_text(encoding="utf-8")
+                self.assertIn(f'const modelRevision = "{revision}";', html)
+                self.assertIn('const modelId = "test/model";', html)
+                self.assertEqual(html.count("revision: modelRevision"), 2)
+                return None
+            self.assertEqual(kwargs["repo_id"], "test/model")
+            self.assertEqual(kwargs["path_in_repo"], "onnx")
+            return Mock(oid=revision)
+
+        api.upload_folder.side_effect = upload
+        self.assertEqual(publish_static(api, Path("model"), "test/model", "test/demo"), revision)
+        self.assertEqual(api.upload_folder.call_count, 2)
 
 
 @unittest.skipUnless(
