@@ -28,7 +28,7 @@ def continue_text(prompt, length):
         raise gr.Error("Metin çok uzun. Lütfen daha kısa bir başlangıç yazın.")
     output = model.generate(
         **inputs, max_new_tokens=min(int(length), available), do_sample=True,
-        temperature=0.8, top_k=50,
+        temperature=0.85, top_k=50, top_p=0.93, repetition_penalty=1.12,
     )
     continuation = tokenizer.decode(output[0, count:], skip_special_tokens=True)
     return continuation if continuation.strip() else "Model bu metni bitirdi. Başka bir başlangıç deneyin."
