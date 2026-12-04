@@ -17,6 +17,10 @@ A Turkish text-completion model trained from scratch on a single GPU, from token
 | Training throughput | ~43,500 tokens/s on one NVIDIA A10G (`g5.xlarge`, BF16) |
 | Training time / total AWS cost | ~18.4 hours / ~$24 |
 
+![Run 2 training and validation loss versus tokens processed](docs/assets/run2_loss.png)
+
+Validation loss reached 4.4713 nats per token after 2.5B training tokens.
+
 On the Turkish BOUN sentence benchmark, the model used **1.336 bits per UTF-8 byte**
 versus 1.539 for GPT-2 Turkish Cased on the same sample. It scored near chance on
 the XCOPA, XNLI and Belebele subsets. The [evaluation notes](EVAL.md) cover the
