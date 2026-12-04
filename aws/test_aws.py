@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -194,7 +195,8 @@ elif tool == "aws":
     }:
         reject(f"Unexpected AWS call: {args}")
 elif tool == "tiny-python":
-    script = Path(next((arg for arg in args if arg.endswith(".py")), "")).name
+    script_path = next((arg for arg in args if arg.endswith(".py")), "")
+    script = Path(script_path).name
     text_file = os.environ["STUB_TURKISH"]
     if script == "train_tokenizer.py":
         args += ["--text-file", text_file, "--val-fraction", "0.25", "--vocab-size", "350"]
@@ -207,6 +209,29 @@ elif tool == "tiny-python":
         args += ["--device", "cpu", "--precision", "fp32", "--context", "16", "--layers", "1",
                  "--width", "32", "--heads", "4", "--batch-size", "2", "--grad-accum", "2",
                  "--steps", "2", "--warmup-steps", "1", "--log-every", "1"]
+        if os.environ.get("STUB_CHECKPOINT_GATE"):
+            args += ["--steps", "3", "--save-every", "1"]
+            if "--resume" not in args:
+                sys.path.insert(0, str(Path(script_path).parent))
+                import train
+                save = train.save_checkpoint
+                gate = Path(os.environ["STUB_CHECKPOINT_GATE"])
+
+                def save_then_crash(path, state):
+                    save(path, state)
+                    if state["step"] == 2:
+                        gate.with_suffix(".done").touch()
+                        raise SystemExit(42)
+                    deadline = time.monotonic() + 20
+                    while not gate.exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    if not gate.exists():
+                        reject("No periodic upload started")
+
+                train.save_checkpoint = save_then_crash
+                sys.argv = args[args.index(script_path):]
+                train.main()
+                raise SystemExit()
     elif script == "sample.py":
         args += ["--device", "cpu", "--max-new-tokens", "2"]
     os.execv(os.environ["STUB_PYTHON"], [os.environ["STUB_PYTHON"], *args])
@@ -377,6 +402,57 @@ class AWSOfflineTest(unittest.TestCase):
         result = self.shell("-c", command, "test", AWS / "bootstrap.sh", self.work)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "newer")
+
+    def test_periodic_checkpoint_upload_survives_replacement_and_resumes_after_crash(self):
+        (self.work / "turkish.txt").write_text(
+            "".join(f"{i}. İstanbul, Iğdır, İzmir ve ışık. Çağdaş Türkçe!\n" for i in range(160)),
+            encoding="utf-8",
+        )
+        command = """
+            source "$1"
+            ln() { echo 'fixture: checkpoint hard link lost the rename race' >&2; return 1; }
+            wait_for_file() {
+                for i in {1..400}; do
+                    if [[ -f $1 ]]; then return 0; fi
+                    sleep .05
+                done
+                return 1
+            }
+            aws() {
+                if [[ $1 == s3 && $2 == cp && ${4:-} == s3://*/ckpt.pt ]]; then
+                    touch "$STUB_CHECKPOINT_GATE"
+                    wait_for_file "$STUB_CHECKPOINT_GATE.done" || return 1
+                fi
+                command aws "$@"
+            }
+            run_training "$2" "$3/artifacts" "$4" > "$3/training.log" 2>&1 &
+            trainer=$!
+            wait_for_file "$3/artifacts/ckpt.pt"
+            sync_live "$3/training.log" "$3/artifacts" "$3"
+            code=0
+            wait "$trainer" || code=$?
+            test "$code" -eq 42
+        """
+        initial = self.work / "initial"
+        initial.mkdir()
+        gate = str(self.work / "advance")
+        result = self.shell("-c", command, "test", AWS / "bootstrap.sh", ROOT, initial,
+                            self.bin / "tiny-python", STUB_CHECKPOINT_GATE=gate)
+        log = initial / "training.log"
+        self.assertEqual(result.returncode, 0, result.stderr + (log.read_text() if log.exists() else ""))
+        artifacts = self.cloud / BUCKET / "runs/test"
+        self.assertTrue((artifacts / "ckpt.pt").is_file())
+        self.assertFalse((artifacts / "model.pt").exists())
+
+        replacement = self.work / "replacement"
+        result = self.shell("-c", 'source "$1"; run_training "$2" "$3/artifacts" "$4"',
+                            "test", AWS / "bootstrap.sh", ROOT, replacement,
+                            self.bin / "tiny-python", STUB_CHECKPOINT_GATE=gate)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Restoring prepared data from S3", result.stdout)
+        self.assertIn("Resuming at step 1", result.stdout)
+        self.assertIn("Saved checkpoint at step 3", result.stdout)
+        self.assertTrue((artifacts / "model.pt").is_file())
 
     def test_launcher_arms_off_instance_watchdog_or_terminates(self):
         key = self.work / "test-key"

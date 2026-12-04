@@ -32,23 +32,19 @@ with_sync_lock() (
     "$@"
 )
 
-upload_checkpoint() {
-    local artifacts=$1 state_dir=$2 signature previous rc=0
+upload_checkpoint() (
+    local artifacts=$1 state_dir=$2 fd snapshot signature previous
     [[ -f $artifacts/ckpt.pt ]] || return 0
-    rm -f "$state_dir/ckpt.snapshot"
-    ln "$artifacts/ckpt.pt" "$state_dir/ckpt.snapshot" || return 1
-    signature=$(stat -c '%i:%s:%y' "$state_dir/ckpt.snapshot") || return 1
+    # Keep this inode readable even if training atomically replaces ckpt.pt.
+    exec {fd}<"$artifacts/ckpt.pt" || return 1
+    snapshot="/proc/self/fd/$fd"
+    signature=$(stat -Lc '%i:%s:%y' "$snapshot") || return 1
     previous=$(cat "$state_dir/checkpoint.last" 2>/dev/null || true)
     if [[ $signature != "$previous" ]]; then
-        if push_object "$state_dir/ckpt.snapshot" ckpt.pt; then
-            printf '%s\n' "$signature" > "$state_dir/checkpoint.last"
-        else
-            rc=1
-        fi
+        push_object "$snapshot" ckpt.pt || return 1
+        printf '%s\n' "$signature" > "$state_dir/checkpoint.last"
     fi
-    rm -f "$state_dir/ckpt.snapshot"
-    return "$rc"
-}
+)
 
 sync_live_locked() {
     local log=$1 artifacts=$2 state_dir=$3 rc=0
