@@ -10,7 +10,7 @@ instance needs at least **4 vCPUs** of quota. The default region is
 
 ## Cost and cutoff
 
-The approved cap is **$100** by default. Use `--max-usd` to set a lower cap
+The default cap is **$100**. Use `--max-usd` to set a lower cap
 (greater than $7). The launcher queries the AWS Pricing API for regional
 Linux On-Demand `g5.xlarge` and gp3 prices. If pricing is unavailable, it can
 use only the documented rates below; it refuses to launch in any other region.
@@ -26,8 +26,7 @@ use only the documented rates below; it refuses to launch in any other region.
 The deadline includes the 200 GiB gp3 root disk (using a conservative 28-day
 month), public IPv4 at $0.005/hour, and a fixed $7 reserve for other charges
 and margin. This gives **about 90 hours from launch** in `us-east-1` and
-**72 hours in `eu-central-1`**, including setup and data preparation. The
-unmeasured A10G training estimate is 18–23 hours before data preparation.
+**72 hours in `eu-central-1`**, including setup and data preparation.
 The absolute cutoff is kept in the private run prefix: a replacement never
 starts a fresh budget clock.
 
@@ -117,7 +116,7 @@ run also uploads `model.pt` (no optimizer), `tokenizer.json` and `sample.txt`.
 If there is no S3 log yet, inspect `/var/log/cloud-init-output.log` on the
 instance for early startup failures.
 
-If a **separately approved** replacement is needed, use the same run ID and
+To launch a replacement, use the same run ID and
 commit with `LAUNCH_ATTEMPT=2` (increment for each subsequent replacement).
 The script rejects a run with an active instance. The replacement restores
 the stored tokenizer, prepared data and latest checkpoint and resumes only
