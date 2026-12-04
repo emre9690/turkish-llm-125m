@@ -4,7 +4,7 @@ This evaluates the public, non-instruction-tuned checkpoint
 [eozer1/turkish-llm-125m](https://huggingface.co/eozer1/turkish-llm-125m)
 against two Turkish GPT-2 base models of similar size and an English GPT-2
 reference. This is a model-quality benchmark, separate from the training-speed
-benchmark in the README.
+benchmark in the [training guide](docs/training.md).
 
 ## Results
 
